@@ -323,38 +323,75 @@ class ScanWorker(
 
         return try {
             val db = AppDb(applicationContext)
-            val cfg = ScanConfigStore.load(applicationContext)
             val symbols = db.symbols()
-            val engine = ScannerEngine(db)
-            val matches = engine.scan(symbols, cfg)
 
-            // Temporary: shows where the scan time went (for speed tuning).
-            val handler = android.os.Handler(android.os.Looper.getMainLooper())
+            // Daily chain: every preset marked AUTO RUN is scanned. If no
+            // preset is marked, the last scan from the scanner screen runs
+            // exactly as before. A manual scan always uses that last scan.
+            val configs: List<ScanConfig> =
+                if (chained) {
+                    PresetStore
+                        .autoRunPresets(applicationContext)
+                        .mapNotNull {
+                            try {
+                                ScanConfigStore.fromJson(it.configJson)
+                            } catch (_: Exception) {
+                                null
+                            }
+                        }
+                        .ifEmpty {
+                            listOf(
+                                ScanConfigStore.load(applicationContext)
+                            )
+                        }
+                } else {
+                    listOf(ScanConfigStore.load(applicationContext))
+                }
 
-            for (delayMs in listOf(0L, 3500L)) {
-                handler.postDelayed({
-                    android.widget.Toast.makeText(
-                        applicationContext,
-                        engine.timingText,
-                        android.widget.Toast.LENGTH_LONG
-                    ).show()
-                }, delayMs)
+            val runConfigs = RunConfigStore(db)
+            var lastTiming = ""
+
+            for (cfg in configs) {
+                try {
+                    val engine = ScannerEngine(db)
+                    val matches = engine.scan(symbols, cfg)
+
+                    lastTiming = engine.timingText
+
+                    val savedTimeframes = ConfigText.timeframesOf(cfg)
+                    val savedConditions = ConfigText.describe(cfg)
+
+                    val runId = db.saveRun(
+                        savedTimeframes,
+                        matches,
+                        savedConditions
+                    )
+
+                    // The real conditions of this scan, so it can be
+                    // tracked later from the history.
+                    runConfigs.save(runId, ScanConfigStore.toJson(cfg))
+                    runConfigs.deleteOrphans()
+                } catch (e: Exception) {
+                    // In the daily chain one bad preset must not stop
+                    // the others.
+                    if (!chained) throw e
+                }
             }
 
-            val savedTimeframes = ConfigText.timeframesOf(cfg)
-            val savedConditions = ConfigText.describe(cfg)
+            // Temporary: shows where the scan time went (for speed tuning).
+            if (lastTiming.isNotEmpty()) {
+                val handler = android.os.Handler(android.os.Looper.getMainLooper())
 
-            val runId = db.saveRun(
-                savedTimeframes,
-                matches,
-                savedConditions
-            )
-
-            // The real conditions of this scan, so it can be tracked later
-            // from the history.
-            val runConfigs = RunConfigStore(db)
-            runConfigs.save(runId, ScanConfigStore.toJson(cfg))
-            runConfigs.deleteOrphans()
+                for (delayMs in listOf(0L, 3500L)) {
+                    handler.postDelayed({
+                        android.widget.Toast.makeText(
+                            applicationContext,
+                            lastTiming,
+                            android.widget.Toast.LENGTH_LONG
+                        ).show()
+                    }, delayMs)
+                }
+            }
 
             Result.success()
         } catch (_: Exception) {
